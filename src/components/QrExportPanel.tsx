@@ -7,6 +7,10 @@ interface QrExportPanelProps {
   publishedUrl?: string | null;
 }
 
+type PrintTemplate = "card" | "tag" | "postcard" | "insert" | "sticker";
+type QrFrame = "none" | "border" | "banner";
+type QrCenterIcon = "none" | "heart" | "star" | "initials";
+
 const THEME_DARK_COLORS: Record<LetterTheme, string> = {
   cream: "#2c241e",
   rose: "#5e1f33",
@@ -22,6 +26,38 @@ function sanitizeSlug(value: string): string {
       .replace(/[^a-z0-9-]+/g, "-")
       .replace(/^-+|-+$/g, "") || "my-letter"
   );
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function injectCenterIconIntoSvg(
+  svg: string,
+  icon: QrCenterIcon,
+  initials: string,
+  accentColor: string
+): string {
+  if (icon === "none") return svg;
+  const viewBoxMatch = svg.match(/viewBox="0 0 (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)"/);
+  const size = viewBoxMatch ? Number(viewBoxMatch[1]) : 41;
+  const cx = size / 2;
+  const cy = size / 2;
+  const r = size * 0.14;
+  const glyph =
+    icon === "heart"
+      ? "♥"
+      : icon === "star"
+        ? "★"
+        : escapeXml((initials || "S").slice(0, 3));
+  const fontSize = icon === "initials" ? r * 0.85 : r * 1.15;
+
+  const badge = `<circle cx="${cx}" cy="${cy}" r="${r * 1.15}" fill="#ffffff"/><circle cx="${cx}" cy="${cy}" r="${r * 0.92}" fill="${accentColor}"/><text x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central" font-family="Georgia, serif" font-weight="700" font-size="${fontSize}" fill="#ffffff">${glyph}</text></svg>`;
+  return svg.replace(/<\/svg>\s*$/, badge);
 }
 
 function triggerDownload(url: string, filename: string) {
@@ -42,11 +78,15 @@ export function QrExportPanel({ letter, publishedUrl }: QrExportPanelProps) {
   );
   const [caption, setCaption] = useState("Scan to open your letter");
   const [colorMode, setColorMode] = useState<"black" | "theme">("black");
+  const [template, setTemplate] = useState<PrintTemplate>("card");
+  const [qrFrame, setQrFrame] = useState<QrFrame>("banner");
+  const [centerIcon, setCenterIcon] = useState<QrCenterIcon>("heart");
   const [svgMarkup, setSvgMarkup] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const darkColor = colorMode === "black" ? "#111111" : THEME_DARK_COLORS[letter.theme];
+  const accentColor = letter.sealColor || THEME_DARK_COLORS[letter.theme];
   const isLocalhost =
     targetUrl.includes("localhost") ||
     targetUrl.includes("127.0.0.1") ||
@@ -85,7 +125,7 @@ export function QrExportPanel({ letter, publishedUrl }: QrExportPanelProps) {
     })
       .then((svg) => {
         if (!active) return;
-        setSvgMarkup(svg);
+        setSvgMarkup(injectCenterIconIntoSvg(svg, centerIcon, letter.sealInitials, accentColor));
         setError(null);
       })
       .catch((err: unknown) => {
@@ -97,7 +137,7 @@ export function QrExportPanel({ letter, publishedUrl }: QrExportPanelProps) {
     return () => {
       active = false;
     };
-  }, [targetUrl, darkColor]);
+  }, [targetUrl, darkColor, centerIcon, letter.sealInitials, accentColor]);
 
   function handleDownloadSvg() {
     if (!svgMarkup) return;
@@ -108,19 +148,27 @@ export function QrExportPanel({ letter, publishedUrl }: QrExportPanelProps) {
   }
 
   async function handleDownloadPng() {
-    const trimmed = targetUrl.trim();
-    if (!trimmed) return;
+    if (!svgMarkup) return;
     try {
-      const dataUrl = await QRCode.toDataURL(trimmed, {
-        errorCorrectionLevel: "H",
-        width: 1024,
-        margin: 2,
-        color: {
-          dark: darkColor,
-          light: "#ffffff",
-        },
+      const size = 1024;
+      const svgBlob = new Blob([svgMarkup], { type: "image/svg+xml;charset=utf-8" });
+      const svgUrl = URL.createObjectURL(svgBlob);
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("Could not render SVG to PNG."));
+        img.src = svgUrl;
       });
-      triggerDownload(dataUrl, `sealed-${safeSlug}.png`);
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas unavailable.");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, size, size);
+      ctx.drawImage(img, 0, 0, size, size);
+      URL.revokeObjectURL(svgUrl);
+      triggerDownload(canvas.toDataURL("image/png"), `sealed-${safeSlug}.png`);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Could not export PNG.");
     }
@@ -136,23 +184,164 @@ export function QrExportPanel({ letter, publishedUrl }: QrExportPanelProps) {
     }
   }
 
+  function handlePrintCard() {
+    const cleanup = () => {
+      document.body.removeAttribute("data-print-target");
+      window.removeEventListener("afterprint", cleanup);
+    };
+    document.body.setAttribute("data-print-target", "qr");
+    window.addEventListener("afterprint", cleanup);
+    window.print();
+    window.setTimeout(cleanup, 1500);
+  }
+
+  const qrElement = (extraClass = "") => (
+    <div className={`qr-frame frame-${qrFrame} ${extraClass}`}>
+      <div
+        className="qr-preview-box"
+        role="img"
+        aria-label={`QR code pointing to ${targetUrl}`}
+        dangerouslySetInnerHTML={{ __html: svgMarkup }}
+      />
+      {qrFrame === "banner" && <span className="qr-banner-label">Scan Me</span>}
+    </div>
+  );
+
   return (
     <div className="qr-panel">
-      <div className="qr-card-print">
-        <p className="qr-card-to">For {letter.toName || "Someone Special"}</p>
-        <div
-          className="qr-preview-box"
-          role="img"
-          aria-label={`QR code pointing to ${targetUrl}`}
-          dangerouslySetInnerHTML={{ __html: svgMarkup }}
-        />
-        {caption.trim() && <p className="qr-card-caption">{caption}</p>}
-        <p className="qr-card-from">From {letter.fromName || "You"}</p>
-      </div>
+      {template === "card" && (
+        <div className="qr-card-print template-card">
+          <p className="qr-card-to">For {letter.toName || "Someone Special"}</p>
+          {qrElement()}
+          {caption.trim() && <p className="qr-card-caption">{caption}</p>}
+          <p className="qr-card-from">From {letter.fromName || "You"}</p>
+        </div>
+      )}
+
+      {template === "tag" && (
+        <div className="qr-card-print template-tag">
+          <span className="tag-hole" aria-hidden="true" />
+          <p className="tag-eyebrow">A note for</p>
+          <p className="qr-card-to">{letter.toName || "Someone Special"}</p>
+          {qrElement("tag-qr")}
+          {caption.trim() && <p className="qr-card-caption">{caption}</p>}
+          <p className="qr-card-from">From {letter.fromName || "You"}</p>
+        </div>
+      )}
+
+      {template === "postcard" && (
+        <div className="qr-card-print template-postcard">
+          <div className="postcard-left">
+            <p className="tag-eyebrow">Sealed Letter</p>
+            <p className="postcard-to">For {letter.toName || "Someone Special"}</p>
+            <p className="postcard-message">{letter.coverMessage}</p>
+            <p className="qr-card-from">With love, {letter.fromName || "You"}</p>
+          </div>
+          <div className="postcard-divider" aria-hidden="true" />
+          <div className="postcard-right">
+            {qrElement("postcard-qr")}
+            {caption.trim() && <p className="qr-card-caption">{caption}</p>}
+          </div>
+        </div>
+      )}
+
+      {template === "insert" && (
+        <div className="qr-card-print template-insert">
+          <div className="insert-inner">
+            <p className="tag-eyebrow">Special Delivery</p>
+            <p className="qr-card-to">{letter.toName || "Guest"}</p>
+            <p className="postcard-message">{letter.coverMessage}</p>
+            {qrElement("insert-qr")}
+            {caption.trim() && <p className="qr-card-caption">{caption}</p>}
+            <p className="qr-card-from">{letter.fromName || "Your Hosts"}</p>
+          </div>
+        </div>
+      )}
+
+      {template === "sticker" && (
+        <div className="qr-card-print template-sticker">
+          {qrElement("sticker-qr")}
+          <p className="sticker-label">{caption.trim() || "Scan to open"}</p>
+        </div>
+      )}
 
       {error && <p className="field-error">{error}</p>}
 
       <div className="qr-controls no-print">
+        <div className="field">
+          <span className="field-label">Print Template</span>
+          <div className="pill-group" role="group" aria-label="Print template">
+            {(
+              [
+                ["card", "Standard Card"],
+                ["tag", "Gift Tag"],
+                ["postcard", "Postcard (A6)"],
+                ["insert", "Wedding Insert"],
+                ["sticker", "Mini Sticker"],
+              ] as [PrintTemplate, string][]
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`pill ${template === id ? "is-active" : ""}`}
+                aria-pressed={template === id}
+                onClick={() => setTemplate(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="field-grid">
+          <div className="field">
+            <span className="field-label">QR Frame</span>
+            <div className="pill-group" role="group" aria-label="QR frame">
+              {(
+                [
+                  ["none", "None"],
+                  ["border", "Border"],
+                  ["banner", "Scan Me"],
+                ] as [QrFrame, string][]
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`pill ${qrFrame === id ? "is-active" : ""}`}
+                  aria-pressed={qrFrame === id}
+                  onClick={() => setQrFrame(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="field">
+            <span className="field-label">Center Icon (Level H)</span>
+            <div className="pill-group" role="group" aria-label="QR center icon">
+              {(
+                [
+                  ["none", "None"],
+                  ["heart", "♥"],
+                  ["star", "★"],
+                  ["initials", "Initials"],
+                ] as [QrCenterIcon, string][]
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`pill ${centerIcon === id ? "is-active" : ""}`}
+                  aria-pressed={centerIcon === id}
+                  onClick={() => setCenterIcon(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
         <label className="field">
           <span className="field-label">Target URL encoded in QR</span>
           <div className="field-row">
@@ -160,7 +349,7 @@ export function QrExportPanel({ letter, publishedUrl }: QrExportPanelProps) {
               type="url"
               value={targetUrl}
               onChange={(e) => setTargetUrl(e.target.value)}
-              placeholder="https://your-domain.com/l/a7x9k2"
+              placeholder="https://your-domain.com/#/l/a7x9k2"
             />
             <button type="button" className="secondary-btn" onClick={handleCopyUrl}>
               {copied ? "Copied" : "Copy"}
@@ -171,7 +360,7 @@ export function QrExportPanel({ letter, publishedUrl }: QrExportPanelProps) {
         {isLocalhost && (
           <p className="qr-note">
             Note: Printed QR codes are permanent. Before printing a real gift, swap in your
-            deployed HTTPS domain (Phase 3/4).
+            deployed HTTPS domain.
           </p>
         )}
 
@@ -187,7 +376,7 @@ export function QrExportPanel({ letter, publishedUrl }: QrExportPanelProps) {
         </label>
 
         <div className="field">
-          <span className="field-label">QR ink color (High error correction H)</span>
+          <span className="field-label">QR ink color</span>
           <div className="pill-group">
             <button
               type="button"
@@ -228,7 +417,7 @@ export function QrExportPanel({ letter, publishedUrl }: QrExportPanelProps) {
           <button
             type="button"
             className="secondary-btn"
-            onClick={() => window.print()}
+            onClick={handlePrintCard}
             disabled={!svgMarkup}
           >
             Print Card

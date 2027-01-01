@@ -1,9 +1,34 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
-import { LetterBlock, LetterData, LetterTheme } from "../types";
+import {
+  EnvelopeLiner,
+  LetterBlock,
+  LetterData,
+  LetterFont,
+  LetterTheme,
+  MusicTrack,
+  SealStyle,
+} from "../types";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL?.trim();
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim();
 const STORAGE_BUCKET = "letter-images";
+
+interface MetaBlock {
+  type: "__meta__";
+  font?: LetterFont;
+  confetti?: boolean;
+  revealAt?: string;
+  passcode?: string;
+  passcodeHint?: string;
+  sealStyle?: SealStyle;
+  sealColor?: string;
+  envelopeLiner?: EnvelopeLiner;
+  musicTrack?: MusicTrack;
+  voiceNoteSrc?: string;
+  voiceNoteLabel?: string;
+}
+
+type StoredBlock = LetterBlock | MetaBlock;
 
 export const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
 
@@ -36,14 +61,79 @@ interface LetterRow {
   seal_initials: string;
   theme: string;
   signature: string;
-  blocks: LetterBlock[];
+  blocks: StoredBlock[];
+}
+
+function packBlocksWithMeta(letter: LetterData, blocks: LetterBlock[]): StoredBlock[] {
+  const hasMeta =
+    (letter.font && letter.font !== "classic") ||
+    Boolean(letter.confetti) ||
+    Boolean(letter.revealAt?.trim()) ||
+    Boolean(letter.passcode?.trim()) ||
+    Boolean(letter.passcodeHint?.trim()) ||
+    (letter.sealStyle && letter.sealStyle !== "initials") ||
+    Boolean(letter.sealColor?.trim()) ||
+    (letter.envelopeLiner && letter.envelopeLiner !== "solid") ||
+    (letter.musicTrack && letter.musicTrack !== "none") ||
+    Boolean(letter.voiceNoteSrc?.trim()) ||
+    Boolean(letter.voiceNoteLabel?.trim());
+
+  if (!hasMeta) return blocks;
+
+  const meta: MetaBlock = {
+    type: "__meta__",
+    ...(letter.font && letter.font !== "classic" ? { font: letter.font } : {}),
+    ...(letter.confetti ? { confetti: true } : {}),
+    ...(letter.revealAt?.trim() ? { revealAt: letter.revealAt.trim() } : {}),
+    ...(letter.passcode?.trim() ? { passcode: letter.passcode.trim() } : {}),
+    ...(letter.passcodeHint?.trim() ? { passcodeHint: letter.passcodeHint.trim() } : {}),
+    ...(letter.sealStyle && letter.sealStyle !== "initials" ? { sealStyle: letter.sealStyle } : {}),
+    ...(letter.sealColor?.trim() ? { sealColor: letter.sealColor.trim() } : {}),
+    ...(letter.envelopeLiner && letter.envelopeLiner !== "solid"
+      ? { envelopeLiner: letter.envelopeLiner }
+      : {}),
+    ...(letter.musicTrack && letter.musicTrack !== "none"
+      ? { musicTrack: letter.musicTrack }
+      : {}),
+    ...(letter.voiceNoteSrc?.trim() ? { voiceNoteSrc: letter.voiceNoteSrc.trim() } : {}),
+    ...(letter.voiceNoteLabel?.trim() ? { voiceNoteLabel: letter.voiceNoteLabel.trim() } : {}),
+  };
+
+  return [meta, ...blocks];
 }
 
 function rowToLetter(row: LetterRow): LetterData {
   const validThemes: LetterTheme[] = ["cream", "rose", "sage", "midnight"];
+  const validFonts: LetterFont[] = ["classic", "modern", "handwritten"];
+  const validSeals: SealStyle[] = ["initials", "heart", "star", "flower", "diamond"];
+  const validLiners: EnvelopeLiner[] = ["solid", "floral", "stripes", "gold-dots"];
+  const validMusic: MusicTrack[] = ["none", "music-box", "soft-piano", "dreamy-harp"];
   const theme = validThemes.includes(row.theme as LetterTheme)
     ? (row.theme as LetterTheme)
     : "cream";
+
+  const rawBlocks = Array.isArray(row.blocks) ? row.blocks : [];
+  let meta: MetaBlock | undefined;
+  const contentBlocks: LetterBlock[] = [];
+
+  for (const item of rawBlocks) {
+    if (item && typeof item === "object" && "type" in item && item.type === "__meta__") {
+      meta = item as MetaBlock;
+    } else {
+      contentBlocks.push(item as LetterBlock);
+    }
+  }
+
+  const font =
+    meta?.font && validFonts.includes(meta.font) ? meta.font : undefined;
+  const sealStyle =
+    meta?.sealStyle && validSeals.includes(meta.sealStyle) ? meta.sealStyle : undefined;
+  const envelopeLiner =
+    meta?.envelopeLiner && validLiners.includes(meta.envelopeLiner)
+      ? meta.envelopeLiner
+      : undefined;
+  const musicTrack =
+    meta?.musicTrack && validMusic.includes(meta.musicTrack) ? meta.musicTrack : undefined;
 
   return {
     slug: row.slug,
@@ -55,7 +145,18 @@ function rowToLetter(row: LetterRow): LetterData {
     sealInitials: row.seal_initials || "",
     theme,
     signature: row.signature || "",
-    blocks: Array.isArray(row.blocks) ? row.blocks : [],
+    blocks: contentBlocks,
+    ...(font ? { font } : {}),
+    ...(meta?.confetti ? { confetti: true } : {}),
+    ...(meta?.revealAt ? { revealAt: meta.revealAt } : {}),
+    ...(meta?.passcode ? { passcode: meta.passcode } : {}),
+    ...(meta?.passcodeHint ? { passcodeHint: meta.passcodeHint } : {}),
+    ...(sealStyle ? { sealStyle } : {}),
+    ...(meta?.sealColor ? { sealColor: meta.sealColor } : {}),
+    ...(envelopeLiner ? { envelopeLiner } : {}),
+    ...(musicTrack ? { musicTrack } : {}),
+    ...(meta?.voiceNoteSrc ? { voiceNoteSrc: meta.voiceNoteSrc } : {}),
+    ...(meta?.voiceNoteLabel ? { voiceNoteLabel: meta.voiceNoteLabel } : {}),
   };
 }
 
@@ -120,6 +221,7 @@ export interface PublishResult {
 export async function publishLetter(letter: LetterData): Promise<PublishResult> {
   const client = getClient();
   const blocks = await uploadPendingImages(letter.blocks);
+  const storedBlocks = packBlocksWithMeta(letter, blocks);
 
   const { data, error } = await client.rpc("create_letter", {
     p_title: letter.title,
@@ -130,7 +232,7 @@ export async function publishLetter(letter: LetterData): Promise<PublishResult> 
     p_seal_initials: letter.sealInitials,
     p_theme: letter.theme,
     p_signature: letter.signature,
-    p_blocks: blocks,
+    p_blocks: storedBlocks,
   });
 
   if (error) {
@@ -154,6 +256,7 @@ export async function updateLetterByToken(
 ): Promise<{ slug: string; blocks: LetterBlock[] }> {
   const client = getClient();
   const blocks = await uploadPendingImages(letter.blocks);
+  const storedBlocks = packBlocksWithMeta(letter, blocks);
 
   const { data, error } = await client.rpc("update_letter_by_token", {
     p_token: editToken,
@@ -165,7 +268,7 @@ export async function updateLetterByToken(
     p_seal_initials: letter.sealInitials,
     p_theme: letter.theme,
     p_signature: letter.signature,
-    p_blocks: blocks,
+    p_blocks: storedBlocks,
   });
 
   if (error) {

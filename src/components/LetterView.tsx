@@ -1,4 +1,6 @@
+import { useEffect, useRef, useState } from "react";
 import { LetterBlock, LetterData } from "../types";
+import { AmbientPlayer, startAmbientMusic } from "../utils/music";
 import { getYouTubeEmbedUrl } from "../utils/youtube";
 
 interface LetterViewProps {
@@ -67,22 +69,88 @@ function renderBlock(block: LetterBlock, index: number) {
 }
 
 export function LetterView({ letter, onClose }: LetterViewProps) {
+  const [musicPlaying, setMusicPlaying] = useState(false);
+  const playerRef = useRef<AmbientPlayer | null>(null);
+  const hasMusic = Boolean(letter.musicTrack && letter.musicTrack !== "none");
+
+  useEffect(() => {
+    return () => {
+      playerRef.current?.stop();
+      playerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    playerRef.current?.stop();
+    playerRef.current = null;
+    setMusicPlaying(false);
+  }, [letter.musicTrack, letter.slug]);
+
+  function toggleMusic() {
+    if (!hasMusic || !letter.musicTrack) return;
+    if (musicPlaying) {
+      playerRef.current?.stop();
+      playerRef.current = null;
+      setMusicPlaying(false);
+    } else {
+      playerRef.current = startAmbientMusic(letter.musicTrack);
+      setMusicPlaying(Boolean(playerRef.current));
+    }
+  }
+
+  function handleSavePdfCopy() {
+    const cleanup = () => {
+      document.body.removeAttribute("data-print-target");
+      window.removeEventListener("afterprint", cleanup);
+    };
+    document.body.setAttribute("data-print-target", "letter");
+    window.addEventListener("afterprint", cleanup);
+    window.print();
+    window.setTimeout(cleanup, 1500);
+  }
+
   return (
-    <article className="letter-card">
+    <article className="letter-card letter-printable" data-font={letter.font ?? "classic"}>
       <div className="letter-topbar">
         <span className="letter-meta-badge">
           From {letter.fromName} &middot; To {letter.toName}
         </span>
-        <span className="letter-date">{letter.date}</span>
+        <div className="letter-topbar-right">
+          {hasMusic && (
+            <button
+              type="button"
+              className={`music-pill no-print ${musicPlaying ? "is-playing" : ""}`}
+              onClick={toggleMusic}
+              aria-pressed={musicPlaying}
+            >
+              {musicPlaying ? "♫ Mute Music" : "♫ Play Music"}
+            </button>
+          )}
+          <span className="letter-date">{letter.date}</span>
+        </div>
       </div>
+
+      {letter.voiceNoteSrc && (
+        <div className="voice-note-card no-print">
+          <span className="voice-note-label">
+            🎙 {letter.voiceNoteLabel?.trim() || "Voice note from " + (letter.fromName || "sender")}
+          </span>
+          <audio controls preload="metadata" src={letter.voiceNoteSrc} className="voice-audio" />
+        </div>
+      )}
 
       <div className="letter-body">{letter.blocks.map(renderBlock)}</div>
 
       <footer className="letter-footer">
         <p className="letter-signature">{letter.signature}</p>
-        <button type="button" className="fold-btn" onClick={onClose}>
-          Fold back into envelope
-        </button>
+        <div className="letter-footer-actions no-print">
+          <button type="button" className="fold-btn" onClick={handleSavePdfCopy}>
+            Save Copy (PDF)
+          </button>
+          <button type="button" className="fold-btn" onClick={onClose}>
+            Fold back into envelope
+          </button>
+        </div>
       </footer>
     </article>
   );
